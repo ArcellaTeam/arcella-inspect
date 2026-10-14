@@ -51,7 +51,7 @@
 //!
 //! ## Design Notes
 //!
-//! - Analysis is based on the **AST** (via `syn`), not MIR/HIRpreserving source-level fidelity.
+//! - Analysis is based on the **AST** (via `syn`), not MIR/HIR preserving source-level fidelity.
 //! - Only **meaningful function calls** are recorded (noise like `.clone()`, `.unwrap()` is filtered).
 //! - Supports **Cargo workspaces** (each crate = subproject).
 //! - External calls (e.g. from `std`, `tokio`) are marked with `external: true`.
@@ -61,11 +61,11 @@ use serde_yaml_ng as serde_yaml;
 use std::{
     collections::HashMap,
     fs,
-    path::{Path},
+    path::Path,
 };
 use syn::{
     Attribute,
-    ItemFn, ItemStruct, ImplItem,
+    ItemFn, ItemStruct, ItemEnum, ImplItem, TraitItem,
     Meta,
     Visibility,
     visit::Visit,
@@ -76,8 +76,8 @@ use walkdir::{WalkDir, DirEntry};
 // =============== PUBLIC API ===============
 
 pub use data::{
-    AnalysisResult, StructDecl, FunctionDecl,
-    YamlOutput, YamlSubproject, YamlFunction, YamlStruct, YamlCall,
+    AnalysisResult, StructDecl, EnumDecl, FunctionDecl, TraitDecl, TraitMethodDecl,
+    YamlOutput, YamlSubproject, YamlStruct, YamlEnum, YamlFunction, YamlTrait, YamlTraitMethod, YamlCall,
 };
 
 /// Analyzes a Rust project directory and returns structured metadata about its code.
@@ -112,8 +112,13 @@ pub fn analyze_project(root: &Path) -> Result<AnalysisResult, Box<dyn std::error
     if !root.is_dir() {
         return Err(format!("'{}' is not a directory", root.display()).into());
     }
-    let (structs, functions) = collect_all_items(root)?;
-    Ok(AnalysisResult { structs, functions })
+    let (structs, enums, traits, functions) = collect_all_items(root)?;
+        Ok(AnalysisResult {
+        structs,
+        enums,
+        traits,
+        functions,
+    })
 }
 
 /// Serializes an [`AnalysisResult`] to a YAML 1.2 string.
@@ -193,6 +198,7 @@ pub fn analysis_to_yaml(
                 },
                 docstring: f.docstring.clone(),
                 attributes: f.attributes.clone(),
+                implements_trait: f.implements_trait.clone(),
                 calls,
             }
         })
@@ -208,10 +214,40 @@ pub fn analysis_to_yaml(
         })
         .collect();
 
+    let yaml_enums: Vec<YamlEnum> = analysis
+        .enums
+        .iter()
+        .map(|e| YamlEnum {
+            name: e.name.clone(),
+            file: e.file.clone(),
+            line: e.line,
+        })
+        .collect();
+
+    let yaml_traits: Vec<YamlTrait> = analysis
+        .traits
+        .iter()
+        .map(|t| YamlTrait {
+            name: t.name.clone(),
+            file: t.file.clone(),
+            line: t.line,
+            docstring: t.docstring.clone(),
+            methods: t.methods.iter().map(|m| YamlTraitMethod {
+                name: m.name.clone(),
+                returns: m.returns.clone(),
+                parameters: m.parameters.clone(),
+                docstring: m.docstring.clone(),
+                attributes: m.attributes.clone(),
+            }).collect(),
+        })
+        .collect();    
+
     let subproject = YamlSubproject {
         name: crate_name,
         root: ".".to_string(),
         structures: yaml_structs,
+        enums: yaml_enums,
+        traits: yaml_traits,
         functions: yaml_functions,
     };
 
@@ -242,6 +278,13 @@ mod data {
         pub line: usize,
     }
 
+    #[derive(Debug, Clone)]
+    pub struct EnumDecl {
+        pub name: String,
+        pub file: String,
+        pub line: usize,
+    }
+
     /// Represents a function or method found in the source code.
     #[derive(Debug, Clone)]
     pub struct FunctionDecl {
@@ -255,6 +298,8 @@ mod data {
         pub returns: String,
         /// List of parameters in `"name: Type"` format.
         pub parameters: Vec<String>,
+        /// Trait implements
+        pub implements_trait: Option<String>,
         /// Documentation comment text (if any), with newlines preserved.
         pub docstring: Option<String>,
         /// List of attributes and qualifiers:
@@ -265,11 +310,39 @@ mod data {
         pub calls: Vec<String>,
     }
 
+    /// Represents a trait definition found in the source code.
+    #[derive(Debug, Clone)]
+    pub struct TraitDecl {
+        /// Name of the trait (e.g., `"IPCConnector"`).
+        pub name: String,
+        /// File path relative to the subproject root.
+        pub file: String,
+        /// Line number where the trait is defined.
+        pub line: usize,
+        /// Trait methods list.
+        pub methods: Vec<TraitMethodDecl>,
+        /// Documentation comment text (if any).
+        pub docstring: Option<String>,
+    }    
+
+    #[derive(Debug, Clone)]
+    pub struct TraitMethodDecl {
+        pub name: String,
+        pub returns: String,
+        pub parameters: Vec<String>,
+        pub docstring: Option<String>,
+        pub attributes: Vec<String>,
+    }
+
     /// The top-level result of a project analysis.
     #[derive(Debug)]
     pub struct AnalysisResult {
         /// All struct definitions found.
         pub structs: Vec<StructDecl>,
+        /// All enum definitions found.
+        pub enums: Vec<EnumDecl>,
+        /// All trait definitions found.
+        pub traits: Vec<TraitDecl>,
         /// All function and method definitions found.
         pub functions: Vec<FunctionDecl>,
     }
@@ -279,6 +352,13 @@ mod data {
     /// YAML representation of a struct.
     #[derive(Serialize, Debug)]
     pub struct YamlStruct {
+        pub name: String,
+        pub file: String,
+        pub line: usize,
+    }
+
+    #[derive(Serialize, Debug)]
+    pub struct YamlEnum {
         pub name: String,
         pub file: String,
         pub line: usize,
@@ -313,8 +393,35 @@ mod data {
         pub docstring: Option<String>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         pub attributes: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub implements_trait: Option<String>,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         pub calls: Vec<YamlCall>,
+    }
+
+    /// YAML representation of a trait.
+    #[derive(Serialize, Debug)]
+    pub struct YamlTrait {
+        pub name: String,
+        pub file: String,
+        pub line: usize,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub docstring: Option<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        pub methods: Vec<YamlTraitMethod>,
+    }    
+
+    /// YAML representation of a trait method.
+    #[derive(Serialize, Debug)]
+    pub struct YamlTraitMethod {
+        pub name: String,
+        pub returns: String,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        pub parameters: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pub docstring: Option<String>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        pub attributes: Vec<String>,
     }
 
     /// YAML representation of a crate (subproject).
@@ -326,6 +433,10 @@ mod data {
         pub root: String,
         #[serde(skip_serializing_if = "Vec::is_empty")]
         pub structures: Vec<YamlStruct>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        pub enums: Vec<YamlEnum>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        pub traits: Vec<YamlTrait>,    
         #[serde(skip_serializing_if = "Vec::is_empty")]
         pub functions: Vec<YamlFunction>,
     }
@@ -373,15 +484,9 @@ fn is_noise_call(name: &str) -> bool {
 /// - It is not an empty or single/two-letter all-lowercase identifier (e.g. `x`, `ok`)
 /// - It starts with a letter or `_`, or contains `::` (indicating a path)
 fn is_meaningful_call(name: &str) -> bool {
-    if name.is_empty() {
-        return false;
-    }
-    if is_noise_call(name) {
-        return false;
-    }
-    if name.len() <= 2 && name.chars().all(|c| c.is_ascii_lowercase()) {
-        return false;
-    }
+    if name.is_empty() { return false; }
+    if is_noise_call(name) { return false; }
+    if name.len() <= 2 && name.chars().all(|c| c.is_ascii_lowercase()) { return false; }
     name.starts_with(|c: char| c.is_alphabetic() || c == '_') || name.contains("::")
 }
 
@@ -405,20 +510,12 @@ fn is_doc_attr(attr: &Attribute) -> bool {
 fn extract_docstring(attrs: &[Attribute]) -> Option<String> {
     let mut lines = Vec::new();
     for attr in attrs {
-        if !attr.path().is_ident("doc") {
-            continue;
-        }
+        if !attr.path().is_ident("doc") { continue; }
         match &attr.meta {
             Meta::NameValue(namevalue) => {
-                if let syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(lit),
-                    ..
-                }) = &namevalue.value
-                {
+                if let syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit), .. }) = &namevalue.value {
                     let mut s = lit.value();
-                    if s.starts_with(' ') {
-                        s = s[1..].to_string();
-                    }
+                    if s.starts_with(' ') { s = s[1..].to_string(); }
                     lines.push(s);
                 }
             }
@@ -430,11 +527,7 @@ fn extract_docstring(attrs: &[Attribute]) -> Option<String> {
             Meta::Path(_) => {}
         }
     }
-    if lines.is_empty() {
-        None
-    } else {
-        Some(lines.join("\n"))
-    }
+    if lines.is_empty() { None } else { Some(lines.join("\n")) }
 }
 
 /// Extracts relevant attributes from a free function (`ItemFn`).
@@ -446,25 +539,15 @@ fn extract_docstring(attrs: &[Attribute]) -> Option<String> {
 fn extract_attributes_from_fn(item_fn: &ItemFn) -> Vec<String> {
     let mut attrs = Vec::new();
     for attr in &item_fn.attrs {
-        if is_doc_attr(attr) {
-            continue;
-        }
+        if is_doc_attr(attr) { continue; }
         if let Some(seg) = attr.path().segments.last() {
             attrs.push(format!("#[{}]", seg.ident));
         }
     }
-    if matches!(item_fn.vis, Visibility::Public(_)) {
-        attrs.push("pub".to_string());
-    }
-    if item_fn.sig.asyncness.is_some() {
-        attrs.push("async".to_string());
-    }
-    if item_fn.sig.unsafety.is_some() {
-        attrs.push("unsafe".to_string());
-    }
-    if item_fn.sig.constness.is_some() {
-        attrs.push("const".to_string());
-    }
+    if matches!(item_fn.vis, Visibility::Public(_)) { attrs.push("pub".to_string()); }
+    if item_fn.sig.asyncness.is_some() { attrs.push("async".to_string()); }
+    if item_fn.sig.unsafety.is_some() { attrs.push("unsafe".to_string()); }
+    if item_fn.sig.constness.is_some() { attrs.push("const".to_string()); }
     attrs
 }
 
@@ -477,22 +560,14 @@ fn extract_attributes_from_impl_method(
 ) -> Vec<String> {
     let mut result = Vec::new();
     for attr in attrs {
-        if is_doc_attr(attr) {
-            continue;
-        }
+        if is_doc_attr(attr) { continue; }
         if let Some(seg) = attr.path().segments.last() {
             result.push(format!("#[{}]", seg.ident));
         }
     }
-    if sig.asyncness.is_some() {
-        result.push("async".to_string());
-    }
-    if sig.unsafety.is_some() {
-        result.push("unsafe".to_string());
-    }
-    if sig.constness.is_some() {
-        result.push("const".to_string());
-    }
+    if sig.asyncness.is_some() { result.push("async".to_string()); }
+    if sig.unsafety.is_some() { result.push("unsafe".to_string()); }
+    if sig.constness.is_some() { result.push("const".to_string()); }
     result
 }
 
@@ -502,14 +577,7 @@ fn extract_attributes_from_impl_method(
 fn format_return_type(ret: &ReturnType) -> String {
     match ret {
         ReturnType::Default => "()".to_string(),
-        ReturnType::Type(_, ty) => {
-            let s = quote! { #ty }.to_string();
-            if s.len() > 60 {
-                "> &".to_string()
-            } else {
-                s
-            }
-        }
+        ReturnType::Type(_, ty) => quote! { #ty }.to_string(),
     }
 }
 
@@ -519,8 +587,7 @@ fn format_return_type(ret: &ReturnType) -> String {
 /// - Named parameters (`x: i32`)
 /// - Self receivers (`self`, `&self`, `&mut self`, `mut self`)
 fn format_parameters(
-    inputs: &syn::punctuated::Punctuated<FnArg,
-	syn::Token![,]>
+    inputs: &syn::punctuated::Punctuated<FnArg, syn::Token![,]>
 ) -> Vec<String> {
     inputs.iter().map(|arg| {
         match arg {
@@ -529,26 +596,56 @@ fn format_parameters(
                     Pat::Ident(p) => p.ident.to_string(),
                     _ => "_".to_string(),
                 };
-                let ty_str = quote! { #pat_type.ty }.to_string();
+
+                let mut ty_str = quote! { #pat_type.ty }.to_string();
+
+                ty_str = ty_str
+                    .replace(" <", "<").replace("< ", "<")
+                    .replace(" >", ">").replace("> ", ">")
+                    .replace(" [", "[").replace("[ ", "[")
+                    .replace(" ]", "]").replace("] ", "]")
+                    .replace(" (", "(").replace("( ", "(")
+                    .replace(" )", ")").replace(") ", ")")
+                    .replace(" ,", ",").replace(", ", ",")
+                    .replace(" ;", ";").replace("; ", ";")
+                    .replace(" ::", "::").replace(":: ", "::");
+
                 format!("{}: {}", pat_str, ty_str)
             }
             FnArg::Receiver(r) => {
-                let mut s = String::from("self");
-                if let Some((_, lifetime)) = &r.reference {
-                    s.insert_str(0, "&");
-                    if let Some(lt) = lifetime {
-                        s.insert_str(1, &format!("{} ", lt));
-                    } else {
-                        s.insert(1, ' ');
+                let mut ty_str = quote! { #r.ty }.to_string();
+                    
+                ty_str = ty_str
+                    .replace(" <", "<").replace("< ", "<")
+                    .replace(" >", ">").replace("> ", ">")
+                    .replace(" [", "[").replace("[ ", "[")
+                    .replace(" ]", "]").replace("] ", "]")
+                    .replace(" (", "(").replace("( ", "(")
+                    .replace(" )", ")").replace(") ", ")")
+                    .replace(" ,", ",").replace(", ", ",")
+                    .replace(" ;", ";").replace("; ", ";")
+                    .replace(" ::", "::").replace(":: ", "::");
+                
+                if ty_str == "Self" {
+                    let mut s = String::from("self");
+                    if let Some((_, lifetime)) = &r.reference {
+                        s.insert_str(0, "&");
+                        if let Some(lt) = lifetime {
+                            s.insert_str(1, &format!("{} ", lt));
+                        } else {
+                            s.insert(1, ' ');
+                        }
+                        if r.mutability.is_some() {
+                            let pos = s.find(' ').unwrap_or(0) + 1;
+                            s.insert_str(pos, "mut ");
+                        }
+                    } else if r.mutability.is_some() {
+                        s = "mut self".to_string();
                     }
-                    if r.mutability.is_some() {
-                        let pos = s.find(' ').unwrap_or(0) + 1;
-                        s.insert_str(pos, "mut ");
-                    }
-                } else if r.mutability.is_some() {
-                    s = "mut self".to_string();
+                    s
+                } else {
+                    format!("self: {}", ty_str)
                 }
-                s
             }
         }
     }).collect()
@@ -560,6 +657,8 @@ fn format_parameters(
 struct FullVisitor {
     current_file: String,
     functions: Vec<FunctionDecl>,
+    traits: Vec<TraitDecl>,
+    enums: Vec<data::EnumDecl>,
     structs: Vec<data::StructDecl>,
 }
 
@@ -577,6 +676,15 @@ impl<'ast> Visit<'ast> for FullVisitor {
             line: i.ident.span().start().line,
         });
         syn::visit::visit_item_struct(self, i);
+    }
+
+    fn visit_item_enum(&mut self, i: &'ast ItemEnum) {
+        self.enums.push(data::EnumDecl {
+            name: i.ident.to_string(),
+            file: self.current_file.clone(),
+            line: i.ident.span().start().line,
+        });
+        syn::visit::visit_item_enum(self, i);
     }
 
     fn visit_item_fn(&mut self, i: &'ast ItemFn) {
@@ -604,6 +712,7 @@ impl<'ast> Visit<'ast> for FullVisitor {
             parameters,
             docstring,
             attributes,
+            implements_trait: None,
             calls,
         });
         syn::visit::visit_item_fn(self, i);
@@ -622,6 +731,8 @@ impl<'ast> Visit<'ast> for FullVisitor {
             }
             _ => "UnknownType".to_string(),
         };
+
+        let trait_name = i.trait_.as_ref().map(|(_, path, _)| path_to_string(path));
 
         for item in &i.items {
             if let ImplItem::Fn(method) = item {
@@ -650,12 +761,43 @@ impl<'ast> Visit<'ast> for FullVisitor {
                     parameters,
                     docstring,
                     attributes,
+                    implements_trait: trait_name.clone(),
                     calls,
                 });
             }
         }
         syn::visit::visit_item_impl(self, i);
     }
+
+    fn visit_item_trait(&mut self, i: &'ast syn::ItemTrait) {
+        let mut methods = Vec::new();
+        for item in &i.items {
+            if let TraitItem::Fn(method) = item {
+                let method_name = method.sig.ident.to_string();
+                let returns = format_return_type(&method.sig.output);
+                let parameters = format_parameters(&method.sig.inputs);
+                let docstring = extract_docstring(&method.attrs);
+                let attributes = extract_attributes_from_impl_method(&method.sig, &method.attrs);
+                
+                methods.push(data::TraitMethodDecl {
+                    name: method_name,
+                    returns,
+                    parameters,
+                    docstring,
+                    attributes,
+                });
+            }
+        }
+
+        self.traits.push(data::TraitDecl {
+            name: i.ident.to_string(),
+            file: self.current_file.clone(),
+            line: i.ident.span().start().line,
+            methods,
+            docstring: extract_docstring(&i.attrs),
+        });
+        syn::visit::visit_item_trait(self, i);
+    }    
 }
 
 impl<'ast> Visit<'ast> for CallVisitor {
@@ -682,18 +824,16 @@ impl<'ast> Visit<'ast> for CallVisitor {
 fn parse_file(
     path: &Path,
     root: &Path,
-) -> Result<(Vec<data::StructDecl>, Vec<FunctionDecl>), Box<dyn std::error::Error>> {
+) -> Result<(Vec<data::StructDecl>, Vec<data::EnumDecl>, Vec<data::TraitDecl>, Vec<FunctionDecl>), Box<dyn std::error::Error>> {
     let code = fs::read_to_string(path)?;
 
-    if code.trim().is_empty() {
-        return Ok((Vec::new(), Vec::new()));
-    }
+    if code.trim().is_empty() { return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new())); }
 
     let syntax = match syn::parse_file(&code) {
         Ok(syntax) => syntax,
         Err(e) => {
             eprintln!("Skipping invalid Rust file: {}: {}", path.display(), e);
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), Vec::new(), Vec::new(), Vec::new()));
         }
     };
 
@@ -707,9 +847,11 @@ fn parse_file(
         current_file: relative_path,
         functions: Vec::new(),
         structs: Vec::new(),
+        enums: Vec::new(),
+        traits: Vec::new(),
     };
     visitor.visit_file(&syntax);
-    Ok((visitor.structs, visitor.functions))
+    Ok((visitor.structs, visitor.enums, visitor.traits, visitor.functions))
 }
 
 /// Checks if a directory entry is hidden (starts with `.`).
@@ -727,9 +869,7 @@ fn is_hidden(entry: &DirEntry) -> bool {
 /// - Hidden files/dirs (`.git`, `.env`)
 /// - Common build/output directories (`target`, `dist`, `build`, `node_modules`)
 fn should_skip_entry(entry: &DirEntry) -> bool {
-    if is_hidden(entry) {
-        return true;
-    }
+    if is_hidden(entry) { return true; }
     let name = entry.file_name();
     name == "target"
         || name == ".git"
@@ -741,8 +881,10 @@ fn should_skip_entry(entry: &DirEntry) -> bool {
 /// Recursively collects all items from a project root.
 fn collect_all_items(
     root_dir: &Path,
-) -> Result<(Vec<data::StructDecl>, Vec<FunctionDecl>), Box<dyn std::error::Error>> {
+) -> Result<(Vec<data::StructDecl>, Vec<data::EnumDecl>, Vec<data::TraitDecl>, Vec<FunctionDecl>), Box<dyn std::error::Error>> {
     let mut all_structs = Vec::new();
+    let mut all_enums = Vec::new();
+    let mut all_traits = Vec::new();
     let mut all_functions = Vec::new();
 
     for entry in WalkDir::new(root_dir)
@@ -752,25 +894,23 @@ fn collect_all_items(
         .filter(|e| e.path().extension().map_or(false, |ext| ext == "rs"))
     {
         if let Some(name) = entry.path().file_name().and_then(|n| n.to_str()) {
-            if name.contains('~') || name.ends_with(".bk") || name.ends_with(".tmp") {
-                continue;
-            }
+            if name.contains('~') || name.ends_with(".bk") || name.ends_with(".tmp") { continue; }
         }
 
-        let (structs, functions) = parse_file(entry.path(), root_dir)?;
+        let (structs, enums, traits, functions) = parse_file(entry.path(), root_dir)?;
         all_structs.extend(structs);
+        all_enums.extend(enums);
+        all_traits.extend(traits);
         all_functions.extend(functions);
     }
 
-    Ok((all_structs, all_functions))
+    Ok((all_structs, all_enums, all_traits, all_functions))
 }
 
 /// Builds an index of functions by their full name for fast lookup.
 fn index_functions(functions: &[FunctionDecl]) -> HashMap<String, &FunctionDecl> {
     let mut map = HashMap::new();
-    for f in functions {
-        map.insert(f.full_name.clone(), f);
-    }
+    for f in functions { map.insert(f.full_name.clone(), f); }
     map
 }
 
@@ -808,7 +948,7 @@ mod tests {
         assert!(!is_meaningful_call("unwrap"));
         assert!(!is_meaningful_call("x"));
         assert!(!is_meaningful_call("ok"));
-        assert!(is_meaningful_call("x::y")); // содержит :: → значимо
+        assert!(is_meaningful_call("x::y"));
     }
 
     #[test]
